@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import io
 import json
 import os
@@ -283,6 +284,20 @@ def display_text(value: object, fallback: str = "Chưa ghi") -> str:
     return cleaned if cleaned else fallback
 
 
+def parse_optional_aphid_count(value: object) -> Optional[int]:
+    """Blank means fall back to AI; zero is a valid manual count."""
+    cleaned = "" if value is None else str(value).strip()
+    if not cleaned:
+        return None
+    try:
+        count = int(cleaned)
+    except (TypeError, ValueError):
+        raise ValueError("Số rệp thủ công phải là số nguyên không âm hoặc để trống.")
+    if count < 0:
+        raise ValueError("Số rệp thủ công không được âm.")
+    return count
+
+
 def normalize_group_type(value: object) -> str:
     """Chuẩn hóa cả dữ liệu cũ không dấu và dữ liệu mới có dấu."""
     raw = str(value or "").strip().lower()
@@ -538,7 +553,7 @@ def delete_all_legacy_observations() -> int:
 
 
 def add_count_source_columns(photos: pd.DataFrame) -> pd.DataFrame:
-    """Manual counts take priority; AI counts require explicit human approval."""
+    """Manual count overrides AI; if blank, use the AI result on the same photo record."""
     result = photos.copy()
     if result.empty:
         result["count_used"] = pd.Series(dtype="float64")
@@ -546,18 +561,16 @@ def add_count_source_columns(photos: pd.DataFrame) -> pd.DataFrame:
         return result
     manual_raw = result["manual_aphid_count"] if "manual_aphid_count" in result else pd.Series(pd.NA, index=result.index)
     ai_raw = result["ai_aphid_count"] if "ai_aphid_count" in result else pd.Series(pd.NA, index=result.index)
-    approved_raw = result["ai_count_approved"] if "ai_count_approved" in result else pd.Series(0, index=result.index)
     manual = pd.to_numeric(manual_raw, errors="coerce")
     ai = pd.to_numeric(ai_raw, errors="coerce")
-    approved = pd.to_numeric(approved_raw, errors="coerce").fillna(0).astype(bool)
     use_manual = manual.notna()
-    use_ai = (~use_manual) & approved & ai.notna()
+    use_ai = (~use_manual) & ai.notna()
     result["count_used"] = pd.NA
     result.loc[use_manual, "count_used"] = manual[use_manual]
     result.loc[use_ai, "count_used"] = ai[use_ai]
-    result["count_source_used"] = "Chưa có số đếm được xác nhận"
+    result["count_source_used"] = "Chưa có số đếm"
     result.loc[use_manual, "count_source_used"] = "Đếm thủ công"
-    result.loc[use_ai, "count_source_used"] = "AI đã được người dùng xác nhận"
+    result.loc[use_ai, "count_source_used"] = "AI (dùng khi không có số thủ công)"
     result["count_used"] = pd.to_numeric(result["count_used"], errors="coerce")
     return result
 
@@ -583,16 +596,16 @@ def sample_count_table(photos: pd.DataFrame, group_id: str, timepoint_id: str) -
             chosen = pd.to_numeric(manual_rows["count_used"], errors="coerce").dropna()
             source = "Đếm thủ công"
         else:
-            ai_rows = sample[sample["count_source_used"] == "AI đã được người dùng xác nhận"]
+            ai_rows = sample[sample["count_source_used"] == "AI (dùng khi không có số thủ công)"]
             chosen = pd.to_numeric(ai_rows["count_used"], errors="coerce").dropna()
-            source = "AI đã xác nhận"
+            source = "AI"
         if chosen.empty:
             continue
         sample_rows.append({
             "replicate_no": key_values[0], "plant_code": key_values[1], "leaf_code": key_values[2],
             "count_used": float(chosen.mean()), "source_used": source,
             "image_n": int(len(sample)), "manual_n": int(len(manual_rows)),
-            "ai_n": int((sample["count_source_used"] == "AI đã được người dùng xác nhận").sum()),
+            "ai_n": int((sample["count_source_used"] == "AI (dùng khi không có số thủ công)").sum()),
         })
     return pd.DataFrame(sample_rows, columns=["replicate_no", "plant_code", "leaf_code", "count_used", "source_used", "image_n", "manual_n", "ai_n"])
 
@@ -607,7 +620,7 @@ def group_timepoint_summary(photos: pd.DataFrame, group_id: str, timepoint_id: s
         "n": int(len(counts)),
         "replicates": int(samples["replicate_no"].nunique()) if not samples.empty else 0,
         "manual_n": int((samples["source_used"] == "Đếm thủ công").sum()) if not samples.empty else 0,
-        "ai_n": int((samples["source_used"] == "AI đã xác nhận").sum()) if not samples.empty else 0,
+        "ai_n": int((samples["source_used"] == "AI").sum()) if not samples.empty else 0,
         "total_photos": int(samples["image_n"].sum()) if not samples.empty else 0,
     }
 
@@ -1049,7 +1062,7 @@ if page == "Tổng quan":
 
     st.markdown("#### Trạng thái nhận diện rệp")
     if get_roboflow_api_key():
-        st.success("Đã cấu hình Roboflow. Lưu ý mô hình hiện tại nhận diện rệp trắng tốt hơn rệp đen; số đếm AI chỉ được dùng khi người nghiên cứu xác nhận.")
+        st.success("Đã cấu hình Roboflow. Lưu ý mô hình hiện tại nhận diện rệp trắng tốt hơn rệp đen; số đếm AI được dùng khi ô thủ công để trống.")
     else:
         st.warning("Chưa cấu hình ROBOFLOW_API_KEY. Bạn vẫn có thể lưu ảnh và nhập số đếm thủ công.")
 
@@ -1322,6 +1335,12 @@ elif page == "Tải ảnh theo thời điểm":
                     image_purpose = st.selectbox("Mục đích ảnh", ["Theo dõi mật độ rệp", "Đếm rệp", "Ảnh tư liệu"])
                     camera_view = st.selectbox("Góc / mặt chụp", ["Mặt dưới lá", "Mặt trên lá", "Toàn bộ lá", "Cận cảnh vùng có rệp", "Toàn cây", "Khác"])
                 image_notes = st.text_area("Ghi chú ảnh", value="")
+                manual_count_text = st.text_input(
+                    "Số rệp đếm thủ công (không bắt buộc)",
+                    value="",
+                    placeholder="Để trống để dùng kết quả AI",
+                    help="Nhập số rệp bạn tự đếm. Số 0 hợp lệ. Nếu để trống, hệ thống dùng số AI sau khi phân tích.",
+                )
                 uploaded_images = st.file_uploader(
                     "7. Chọn ảnh JPG / PNG / WEBP của cùng một mẫu lá",
                     type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True,
@@ -1347,7 +1366,15 @@ elif page == "Tải ảnh theo thời điểm":
                         pass
 
             if upload_submitted:
-                if not plant_code.strip() or not leaf_code.strip():
+                try:
+                    manual_count_value = parse_optional_aphid_count(manual_count_text)
+                    manual_count_error = None
+                except ValueError as count_exc:
+                    manual_count_value = None
+                    manual_count_error = str(count_exc)
+                if manual_count_error:
+                    st.error(manual_count_error)
+                elif not plant_code.strip() or not leaf_code.strip():
                     st.error("Cần nhập mã cây và mã lá trước khi lưu ảnh.")
                 elif not uploaded_images:
                     st.error("Bạn chưa chọn ảnh.")
@@ -1362,6 +1389,7 @@ elif page == "Tải ảnh theo thời điểm":
                     ai_success_count = 0
                     ai_failed = []
                     failed = []
+                    saved_photo_ids = []
                     for image_file in uploaded_images:
                         payload = image_file.getvalue()
                         if len(payload) > 20 * 1024 * 1024:
@@ -1423,10 +1451,10 @@ elif page == "Tải ảnh theo thời điểm":
                                     "image_width": int(width),
                                     "image_height": int(height),
                                     "ai_aphid_count": ai_aphid_count,
-                                    "manual_aphid_count": None,
+                                    "manual_aphid_count": manual_count_value,
                                     "ai_confidence": ai_confidence,
                                     "ai_model": ai_model,
-                                    "ai_count_approved": 0,
+                                    "ai_count_approved": 1 if ai_aphid_count is not None else 0,
                                     "analysis_status": analysis_status,
                                     "notes": image_notes.strip(),
                                     "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -1434,6 +1462,7 @@ elif page == "Tải ảnh theo thời điểm":
                                     "ai_note": ai_note,
                                 })
                                 saved_count += 1
+                                saved_photo_ids.append(photo_id)
                             except Exception:
                                 saved_file = resolve_saved_path(saved_path)
                                 if saved_file:
@@ -1447,6 +1476,7 @@ elif page == "Tải ảnh theo thời điểm":
                             failed.append(f"{image_file.name}: {exc}")
 
                     if saved_count:
+                        st.session_state["recent_uploaded_photo_ids"] = saved_photo_ids
                         st.success(f"Đã lưu {saved_count} ảnh vào đúng thí nghiệm / nhóm / mốc thời gian.")
                     if auto_ai_analyze:
                         st.info(f"AI đã xử lý thành công {ai_success_count}/{saved_count} ảnh. Các kết quả được gắn vào chính hồ sơ ảnh, không tạo bản ghi ảnh rời.")
@@ -1457,7 +1487,61 @@ elif page == "Tải ảnh theo thời điểm":
                     if failed:
                         st.error("Một số ảnh chưa lưu được:\n- " + "\n- ".join(failed))
                     if saved_count:
-                        st.caption("Mở 'Thư viện ảnh' để xem ảnh gốc, ảnh AI đã đánh dấu, sửa thông tin hoặc xóa hồ sơ ảnh.")
+                        st.caption("Kết quả và ô nhập số đếm thủ công sẽ xuất hiện ngay bên dưới; không cần chuyển sang mục khác.")
+
+            # Keep the latest upload results on this page so manual verification stays in the same workflow.
+            recent_upload_ids = st.session_state.get("recent_uploaded_photo_ids", [])
+            if recent_upload_ids:
+                current_upload_records = read_experiment_photos(selected_exp)
+                if not current_upload_records.empty:
+                    current_upload_records = current_upload_records[
+                        current_upload_records["photo_id"].astype(str).isin([str(x) for x in recent_upload_ids])
+                    ]
+                    if not current_upload_records.empty:
+                        st.divider()
+                        st.markdown("### Kết quả AI và nhập số đếm thủ công")
+                        st.caption("Nhập số thủ công ngay tại đây nếu AI đếm sai. Để trống để dùng số AI. Dữ liệu được lưu vào cùng hồ sơ ảnh và tự đồng bộ với thư viện, đánh giá xanh–vàng–đỏ và so sánh công thức.")
+                        for record in current_upload_records.to_dict("records"):
+                            photo_id = str(record["photo_id"])
+                            with st.container(border=True):
+                                result_cols = st.columns([1, 2])
+                                with result_cols[0]:
+                                    inline_original = resolve_saved_path(record.get("image_path"))
+                                    if inline_original:
+                                        st.image(str(inline_original), caption=record.get("original_filename", "Ảnh gốc"), use_container_width=True)
+                                with result_cols[1]:
+                                    ai_value = record.get("ai_aphid_count")
+                                    manual_value = record.get("manual_aphid_count")
+                                    st.write(f"**{record.get('original_filename', 'Ảnh')}**")
+                                    if pd.notna(ai_value):
+                                        st.metric("AI phát hiện", int(ai_value))
+                                        if pd.notna(record.get("ai_confidence")):
+                                            st.caption(f"Độ tin cậy trung bình: {float(record['ai_confidence']):.1%}")
+                                    else:
+                                        st.info("Ảnh chưa có kết quả AI. Bạn có thể nhập số thủ công tại đây hoặc chạy AI sau.")
+                                    inline_manual_default = str(int(manual_value)) if pd.notna(manual_value) else ""
+                                    with st.form(f"inline_manual_count_form_{photo_id}"):
+                                        inline_manual_text = st.text_input(
+                                            "Số rệp đếm thủ công (để trống để dùng AI)",
+                                            value=inline_manual_default,
+                                            placeholder="Để trống để dùng kết quả AI",
+                                            key=f"inline_manual_count_{photo_id}",
+                                        )
+                                        inline_save = st.form_submit_button("Lưu số đếm cho ảnh này", type="primary")
+                                    if inline_save:
+                                        try:
+                                            inline_count = parse_optional_aphid_count(inline_manual_text)
+                                            update_experiment_photo(photo_id, {
+                                                "manual_aphid_count": inline_count,
+                                                "ai_count_approved": 1 if pd.notna(ai_value) else 0,
+                                                "analysis_status": "Đã nhập số đếm thủ công" if inline_count is not None else ("AI được dùng khi không có số thủ công" if pd.notna(ai_value) else "Chưa có số đếm"),
+                                            })
+                                            st.success("Đã lưu số đếm. Các trang khác sẽ dùng đúng giá trị trong hồ sơ ảnh này.")
+                                            st.rerun()
+                                        except ValueError as count_exc:
+                                            st.error(str(count_exc))
+                                        except Exception as save_exc:
+                                            st.error(f"Không lưu được số đếm: {save_exc}")
 
     st.divider()
     st.markdown("#### Ảnh đã lưu gần đây")
@@ -1556,12 +1640,15 @@ elif page == "Thư viện ảnh":
                             if current_view not in view_options:
                                 view_options.append(current_view)
                             edit_view = st.selectbox("Góc / mặt chụp", view_options, index=view_options.index(current_view), key=f"edit_view_{photo_id}")
-                            manual_enabled = st.checkbox("Có số đếm thủ công", value=pd.notna(row.get("manual_aphid_count")), key=f"edit_manual_enabled_{photo_id}")
-                            edit_manual_count = st.number_input("Số rệp đếm thủ công", min_value=0, max_value=100000, value=(int(row.get("manual_aphid_count")) if pd.notna(row.get("manual_aphid_count")) else 0), key=f"edit_manual_count_{photo_id}")
                             ai_count_value = row.get("ai_aphid_count")
-                            ai_approved_now = bool(int(row.get("ai_count_approved") or 0)) if pd.notna(row.get("ai_count_approved")) else False
-                            edit_ai_approved = st.checkbox("Chấp nhận số đếm AI để dùng trong thống kê (chỉ sau khi đã kiểm tra ảnh)", value=ai_approved_now, disabled=pd.isna(ai_count_value), key=f"edit_ai_approved_{photo_id}")
-                            st.caption("Nếu có số đếm thủ công, AgrIAI luôn ưu tiên số thủ công. Kết quả AI không được đưa vào thống kê cho đến khi bạn xác nhận.")
+                            current_manual_text = str(int(row.get("manual_aphid_count"))) if pd.notna(row.get("manual_aphid_count")) else ""
+                            edit_manual_count_text = st.text_input(
+                                "Số rệp đếm thủ công (để trống để dùng AI)",
+                                value=current_manual_text,
+                                placeholder="Để trống để dùng kết quả AI",
+                                key=f"edit_manual_count_{photo_id}",
+                            )
+                            st.caption("Số thủ công được ưu tiên; để trống thì dùng kết quả AI nếu có.")
                         edit_notes = st.text_area("Ghi chú", value=str(row.get("notes") or ""), key=f"edit_notes_{photo_id}")
                         edit_submitted = st.form_submit_button("Lưu thay đổi", type="primary", use_container_width=True)
                     if edit_submitted:
@@ -1569,14 +1656,15 @@ elif page == "Thư viện ảnh":
                             datetime.strptime(edit_date.strip(), "%Y-%m-%d")
                             if edit_time.strip():
                                 datetime.strptime(edit_time.strip(), "%H:%M:%S")
+                            edit_manual_count_value = parse_optional_aphid_count(edit_manual_count_text)
                             update_experiment_photo(photo_id, {
                                 "group_id": str(edit_group_id), "timepoint_id": str(edit_timepoint_id),
                                 "replicate_no": int(edit_replicate), "plant_code": edit_plant.strip(),
                                 "leaf_code": edit_leaf.strip(), "capture_date": edit_date.strip(),
                                 "capture_time": edit_time.strip(), "image_purpose": edit_purpose,
                                 "camera_view": edit_view,
-                                "manual_aphid_count": int(edit_manual_count) if manual_enabled else None,
-                                "ai_count_approved": 1 if edit_ai_approved else 0,
+                                "manual_aphid_count": edit_manual_count_value,
+                                "ai_count_approved": 1 if pd.notna(ai_count_value) else 0,
                                 "notes": edit_notes.strip(),
                             })
                             st.success("Đã cập nhật thông tin ảnh.")
@@ -1652,13 +1740,13 @@ elif page == "Phân tích ảnh rệp":
                         update_experiment_photo(str(selected_id), {
                             "ai_aphid_count": int(ai_count), "ai_confidence": ai_conf,
                             "ai_model": f"Roboflow Universe: {ROBOFLOW_MODEL_ID}",
-                            "ai_count_approved": 0,
-                            "analysis_status": "AI đã phân tích – chờ người kiểm tra",
+                            "ai_count_approved": 1,
+                            "analysis_status": "AI đã phân tích – dùng AI nếu không có số thủ công",
                             "annotated_image_path": new_annotated_path, "ai_note": ai_note,
                         })
                         if old_path and pd.notna(old_path) and str(old_path) != new_annotated_path:
                             _delete_file_if_unreferenced(str(old_path))
-                    st.success(f"Đã cập nhật {ai_count} dự đoán AI vào hồ sơ ảnh. Số đếm chưa được dùng trong thống kê cho đến khi bạn xác nhận ở Thư viện ảnh.")
+                    st.success(f"Đã cập nhật {ai_count} dự đoán AI vào hồ sơ ảnh. Nếu để trống số thủ công, kết quả AI được dùng trong thống kê.")
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Không phân tích được ảnh: {type(exc).__name__}: {exc}")
@@ -1672,6 +1760,33 @@ elif page == "Phân tích ảnh rệp":
                 marked = resolve_saved_path(selected_row.get("annotated_image_path"))
                 if marked:
                     st.image(str(marked), caption="Ảnh đã được AI đánh dấu", use_container_width=True)
+
+                st.divider()
+                st.markdown("#### Số đếm thủ công (không bắt buộc)")
+                ai_manual_current = selected_row.get("manual_aphid_count")
+                ai_manual_default = str(int(ai_manual_current)) if pd.notna(ai_manual_current) else ""
+                with st.form(f"ai_manual_override_form_{selected_id}"):
+                    ai_manual_text = st.text_input(
+                        "Số rệp đếm thủ công",
+                        value=ai_manual_default,
+                        placeholder="Để trống để dùng kết quả AI",
+                        help="Số thủ công thay thế số AI. Xóa ô và lưu để quay lại dùng số AI.",
+                    )
+                    ai_manual_save = st.form_submit_button("Lưu số đếm vào hồ sơ ảnh", type="primary")
+                if ai_manual_save:
+                    try:
+                        ai_manual_count = parse_optional_aphid_count(ai_manual_text)
+                        update_experiment_photo(str(selected_id), {
+                            "manual_aphid_count": ai_manual_count,
+                            "ai_count_approved": 1 if pd.notna(selected_row.get("ai_aphid_count")) else 0,
+                            "analysis_status": "Đã nhập số đếm thủ công" if ai_manual_count is not None else ("AI được dùng khi không có số thủ công" if pd.notna(selected_row.get("ai_aphid_count")) else "Chưa có số đếm"),
+                        })
+                        st.success("Đã lưu số đếm vào hồ sơ ảnh. Các trang thống kê sử dụng cùng giá trị này.")
+                        st.rerun()
+                    except ValueError as count_exc:
+                        st.error(str(count_exc))
+                    except Exception as save_exc:
+                        st.error(f"Không lưu được số đếm: {save_exc}")
 
 # -----------------------------------------------------------------------------
 # PAGE 5 – COMPARISON
@@ -1737,17 +1852,42 @@ elif page == "Đánh giá mức độ rệp":
                     "Số mẫu lá có số đếm": current_summary["n"],
                     "Số lần lặp / dự kiến": f"{current_summary['replicates']} / {planned_reps}",
                     "Trong đó thủ công": current_summary["manual_n"],
-                    "AI đã xác nhận": current_summary["ai_n"],
+                    "AI dùng dự phòng": current_summary["ai_n"],
                     "Xu hướng": trend, "Mức đánh giá": status,
                 })
             risk_df = pd.DataFrame(risk_table)
+            st.markdown("### Kết quả theo nhóm")
+            for result_row in risk_table:
+                level_text = str(result_row["Mức đánh giá"])
+                if level_text.startswith("Xanh"):
+                    level_color, level_icon = "#15803D", "🟢"
+                elif level_text.startswith("Vàng"):
+                    level_color, level_icon = "#B45309", "🟡"
+                elif level_text.startswith("Đỏ"):
+                    level_color, level_icon = "#B91C1C", "🔴"
+                else:
+                    level_color, level_icon = "#64748B", "⚪"
+                safe_group = html.escape(str(result_row["Mã nhóm"]))
+                safe_name = html.escape(str(result_row["Tên nhóm"]))
+                safe_status = html.escape(level_text)
+                safe_trend = html.escape(str(result_row["Xu hướng"]))
+                density_value = result_row["Rệp TB/lá mẫu"]
+                density_text = f"{density_value:.2f}" if density_value is not None else "—"
+                st.markdown(
+                    f"<div style='padding:10px 14px;margin:6px 0;border:1px solid {level_color}55;border-radius:10px;'>"
+                    f"<b>{safe_group} · {safe_name}</b> — "
+                    f"<span style='color:{level_color};font-weight:800'>{level_icon} {safe_status}</span>"
+                    f"<br><span style='color:#64748b'>Mật độ: {density_text} rệp/lá mẫu · Xu hướng: {safe_trend}</span>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
             st.dataframe(risk_df, use_container_width=True, hide_index=True)
-            st.info("AgrIAI ưu tiên số đếm thủ công. Số đếm AI chỉ được đưa vào bảng khi người dùng đã xác nhận trong Thư viện ảnh. Ảnh rệp đen hiện có thể bị mô hình bỏ sót.")
+            st.info("Số thủ công được ưu tiên; nếu để trống thì dùng kết quả AI khi có. Mô hình có thể bỏ sót rệp đen nên cần kiểm tra và nhập số thủ công khi AI nhận diện sai.")
             st.caption("Ngưỡng xanh/vàng/đỏ chỉ có giá trị trong điều kiện lấy mẫu thống nhất (cùng loại lá, góc chụp, đơn vị mẫu và cách đếm). Nếu chưa có hướng dẫn đáng tin cậy, hãy để ngưỡng trống thay vì dùng số tùy ý.")
 
 elif page == "So sánh công thức":
     st.subheader("So sánh công thức theo mức giảm mật độ rệp")
-    st.caption("Đánh giá mức giảm số rệp hiện diện; không suy diễn số rệp chết. Số liệu AI chỉ được dùng sau khi người nghiên cứu xác nhận.")
+    st.caption("Đánh giá mức giảm số rệp hiện diện; không suy diễn số rệp chết. Số thủ công được ưu tiên; nếu để trống thì dùng kết quả AI đã có.")
     compare_experiments = read_experiments()
     if compare_experiments.empty:
         st.info("Chưa có thí nghiệm để so sánh.")
@@ -1761,7 +1901,7 @@ elif page == "So sánh công thức":
         compare_times = read_experiment_timepoints(compare_exp_id)
         compare_photos = read_experiment_photos(compare_exp_id)
         if compare_times.empty or compare_groups.empty or compare_photos.empty:
-            st.info("Cần có nhóm, mốc thời gian và ảnh đã nhập số đếm thủ công hoặc AI đã được xác nhận.")
+            st.info("Cần có nhóm, mốc thời gian và ảnh đã nhập số đếm thủ công hoặc đã có kết quả AI.")
         else:
             ordered_compare_times = compare_times.sort_values("sort_order").reset_index(drop=True)
             baseline_id = str(ordered_compare_times.iloc[0]["timepoint_id"])
